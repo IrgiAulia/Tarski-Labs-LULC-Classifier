@@ -1,18 +1,20 @@
 """Dock widget: Bands -> Training -> Classify -> Results."""
 import csv
+import itertools
 import os
 import tempfile
 import time
 
 from qgis.core import (
-    Qgis, QgsApplication, QgsCoordinateTransform, QgsDefaultValue,
-    QgsEditFormConfig, QgsExpression, QgsField, QgsMapLayerProxyModel,
+    Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
+    QgsCsException, QgsDefaultValue, QgsEditFormConfig, QgsExpression,
+    QgsFeatureRequest, QgsField, QgsMapLayerProxyModel,
     QgsProject, QgsRasterLayer, QgsTask, QgsVectorLayer, QgsWkbTypes,
 )
 from qgis.gui import (
     QgsColorButton, QgsFieldComboBox, QgsFileWidget, QgsMapLayerComboBox,
 )
-from qgis.PyQt.QtCore import Qt, QVariant
+from qgis.PyQt.QtCore import QMetaType, Qt, QVariant
 from qgis.PyQt.QtGui import QColor, QFont, QPainter, QPen
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QComboBox, QDockWidget, QDoubleSpinBox, QFileDialog,
@@ -51,6 +53,15 @@ def _hint(text):
     return lab
 
 
+def _field(name, kind):
+    """QgsField without the QVariant constructor deprecated in QGIS 3.38."""
+    try:
+        return QgsField(name, {'int': QMetaType.Type.Int,
+                               'str': QMetaType.Type.QString}[kind])
+    except (AttributeError, TypeError):  # QGIS < 3.38
+        return QgsField(name, {'int': QVariant.Int, 'str': QVariant.String}[kind])
+
+
 def _primary(text):
     b = QPushButton(text)
     b.setObjectName('primary')
@@ -59,8 +70,9 @@ def _primary(text):
 
 def _set_filters(combo, polygon_point=False, raster=False):
     try:  # QGIS >= 3.34
-        f = Qgis.LayerFilter.RasterLayer if raster else \
-            (Qgis.LayerFilter.PolygonLayer | Qgis.LayerFilter.PointLayer)
+        f = Qgis.LayerFilters(Qgis.LayerFilter.RasterLayer) if raster else \
+            (Qgis.LayerFilters(Qgis.LayerFilter.PolygonLayer) |
+             Qgis.LayerFilter.PointLayer)
     except AttributeError:
         f = QgsMapLayerProxyModel.RasterLayer if raster else \
             (QgsMapLayerProxyModel.PolygonLayer | QgsMapLayerProxyModel.PointLayer)
@@ -127,7 +139,10 @@ class TarskiDock(QDockWidget):
         self.samples = None
         self.task = None
         self.preview_id = None
+        self.preview_path = None
         self.last_report = None
+        self.closed = False
+        self._seq = itertools.count(1)
         self._build()
         self.refresh_bands()
         prj = QgsProject.instance()
@@ -135,6 +150,7 @@ class TarskiDock(QDockWidget):
         prj.layersRemoved.connect(self.refresh_bands)
 
     def disconnect_project(self):
+        self.closed = True
         prj = QgsProject.instance()
         for sig in (prj.layersAdded, prj.layersRemoved):
             try:
@@ -315,7 +331,9 @@ class TarskiDock(QDockWidget):
                                    ('iters', 'Iterations', QSpinBox, (2, 500, 20))])
         lay.addWidget(box)
 
-        self.holdout = QCheckBox('Validate with 30% hold-out pixels')
+        self.holdout = QCheckBox('Validate with 30% hold-out ROIs')
+        self.holdout.setToolTip('Whole ROIs are held out when a class has two '
+                                'or more, which gives a realistic accuracy.')
         self.holdout.setChecked(True)
         lay.addWidget(self.holdout)
         row = QHBoxLayout()
@@ -441,6 +459,21 @@ class TarskiDock(QDockWidget):
         return w
 
     # ========================================================= helpers
+    def tmp_file(self, stem, ext='.tif'):
+        """Unique temp path: never overwrites a raster QGIS has open."""
+        return os.path.join(self.tmp, '%s_%s_%d%s' % (
+            stem, time.strftime('%Y%m%d_%H%M%S'), next(self._seq), ext))
+
+    @staticmethod
+    def _remove_raster(path):
+        if not path:
+            return
+        for p in (path, os.path.splitext(path)[0] + '.qml', path + '.aux.xml'):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
     def say(self, msg, level=None):
         self.log.appendPlainText(time.strftime('%H:%M:%S  ') + msg)
         if level is not None:
@@ -459,6 +492,8 @@ class TarskiDock(QDockWidget):
             return
 
         def finished(exc, result=None):
+            if self.closed:  # plugin unloaded while the job was running
+                return
             self.task = None
             self._busy(False)
             if isinstance(exc, engine.Cancelled) or \
@@ -554,7 +589,10 @@ class TarskiDock(QDockWidget):
         if not layers:
             raise ValueError('Select at least one raster in “① Bands”.')
         paths = [l.source() for l in layers]
-        vrt = os.path.join(self.tmp, 'stack_%d.vrt' % int(time.time() * 1000))
+        if len({l.crs().authid() or l.crs().toWkt() for l in layers}) > 1:
+            raise ValueError('The selected rasters use different CRSs; '
+                             'reproject them to one CRS first.')
+        vrt = self.tmp_file('stack', '.vrt')
         path = engine.build_stack(paths, vrt)
         return path, engine.stack_info(path)
 
@@ -578,13 +616,13 @@ class TarskiDock(QDockWidget):
 
     def new_roi_layer(self):
         layers = self.selected_layers()
-        crs = layers[0].crs().authid() if layers and layers[0].crs().authid() \
-            else QgsProject.instance().crs().authid()
-        lyr = QgsVectorLayer('Polygon?crs=%s' % crs, 'Tarski ROI', 'memory')
+        crs = layers[0].crs() if layers and layers[0].crs().isValid() \
+            else QgsProject.instance().crs()
+        lyr = QgsVectorLayer('Polygon', 'Tarski ROI', 'memory')
+        lyr.setCrs(crs if crs.isValid() else QgsCoordinateReferenceSystem())
         lyr.dataProvider().addAttributes([
-            QgsField('class_id', QVariant.Int),
-            QgsField('class_name', QVariant.String),
-            QgsField('color', QVariant.String)])
+            _field('class_id', 'int'), _field('class_name', 'str'),
+            _field('color', 'str')])
         lyr.updateFields()
         lyr.renderer().symbol().setOpacity(0.55)
         QgsProject.instance().addMapLayer(lyr)
@@ -665,7 +703,10 @@ class TarskiDock(QDockWidget):
         if not lyr or not fid:
             return out
         has_color = lyr.fields().indexOf('color') >= 0
-        for f in lyr.getFeatures():
+        req = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+        req.setSubsetOfAttributes([n for n in (fid, fname, 'color') if n and
+                                   lyr.fields().indexOf(n) >= 0], lyr.fields())
+        for f in lyr.getFeatures(req):
             try:
                 cid = int(f[fid])
             except (TypeError, ValueError):
@@ -788,9 +829,13 @@ class TarskiDock(QDockWidget):
             holdout = self.holdout.isChecked()
 
             def work(task):
-                X, y = engine.extract_samples(path, rois, cancel=task.isCanceled)
+                X, y, groups = engine.extract_samples(
+                    path, rois, cancel=task.isCanceled, return_groups=True)
                 task.setProgress(30)
-                score = engine.holdout_score(method, X, y, params) if holdout else None
+                score = engine.holdout_score(method, X, y, params,
+                                             groups=groups) if holdout else None
+                if task.isCanceled():
+                    raise engine.Cancelled()
                 task.setProgress(60)
                 model = engine.Model(method, **params).fit(X, y)
                 return model, X, y, score
@@ -808,7 +853,7 @@ class TarskiDock(QDockWidget):
                 txt = '✓ %s · %d classes · %d px' % (
                     engine.SUPERVISED[method], len(model.classes), len(y))
                 if score:
-                    txt += '\nHold-out OA %.1f%% · κ %.3f' % (
+                    txt += '\nHold-out (by ROI) OA %.1f%% · κ %.3f' % (
                         100 * score['overall'], score['kappa'])
                 self.model_label.setText(txt)
                 self.say(txt.replace('\n', ' · '), Qgis.Success)
@@ -861,8 +906,14 @@ class TarskiDock(QDockWidget):
         ext = canvas.extent()
         dst = raster_crs(info['wkt'])
         src = canvas.mapSettings().destinationCrs()
-        if dst.isValid() and src != dst:
-            ext = QgsCoordinateTransform(src, dst, QgsProject.instance()).transformBoundingBox(ext)
+        if dst.isValid() and src.isValid() and src != dst:
+            try:
+                ext = QgsCoordinateTransform(src, dst, QgsProject.instance()
+                                             ).transformBoundingBox(ext)
+            except QgsCsException:
+                self.say('Cannot transform the map view to the raster CRS.',
+                         Qgis.Warning)
+                return
         gt = info['geotransform']
         c0 = max(0, int((ext.xMinimum() - gt[0]) / gt[1]))
         c1 = min(info['width'], int((ext.xMaximum() - gt[0]) / gt[1]) + 1)
@@ -872,10 +923,13 @@ class TarskiDock(QDockWidget):
             self.say('The map view does not overlap the bands.', Qgis.Warning)
             return
         w, h = c1 - c0, r1 - r0
-        scale = min(1.0, max(canvas.width(), 400) / float(w),
-                    max(canvas.height(), 300) / float(h))
+        # Retina / HiDPI: classify at the real screen resolution so the
+        # preview stays sharp, but never above the native raster resolution
+        dpr = canvas.devicePixelRatioF() if hasattr(canvas, 'devicePixelRatioF') else 1.0
+        scale = min(1.0, max(canvas.width() * dpr, 400) / float(w),
+                    max(canvas.height() * dpr, 300) / float(h))
         size = (max(1, int(w * scale)), max(1, int(h * scale)))
-        out = os.path.join(self.tmp, 'preview_%d.tif' % int(time.time() * 1000))
+        out = self.tmp_file('preview')
         model = self.model
 
         def work(task):
@@ -884,9 +938,13 @@ class TarskiDock(QDockWidget):
                                    cancel=task.isCanceled)
 
         def done(p):
+            old = self.preview_path
             lyr = add_classified(p, 'Tarski preview', model.names, model.colors,
                                  replace_id=self.preview_id)
             self.preview_id = lyr.id() if lyr else None
+            self.preview_path = p
+            if old and old != p:
+                self._remove_raster(old)  # keep the temp folder small
             self.say('Preview ready (%d × %d px).' % size)
 
         self.run_task('Preview', work, done)
@@ -899,11 +957,16 @@ class TarskiDock(QDockWidget):
         except ValueError as e:
             self.say(str(e), Qgis.Warning)
             return
-        out = self.out_file.filePath().strip() or os.path.join(
-            self.tmp, 'classification_%d.tif' % int(time.time()))
+        out = self.out_file.filePath().strip() or self.tmp_file('classification')
         if not out.lower().endswith(('.tif', '.tiff')):
             out += '.tif'
         conf = os.path.splitext(out)[0] + '_confidence.tif' if self.conf_chk.isChecked() else None
+        prj = QgsProject.instance()
+        for lyr in prj.mapLayers().values():
+            if lyr.source() in (out, conf):
+                self.say('“%s” is open in the project; remove it or choose '
+                         'another output file.' % lyr.name(), Qgis.Warning)
+                return
         model = self.model
 
         def work(task):
@@ -957,7 +1020,7 @@ class TarskiDock(QDockWidget):
         if not src:
             return
         size = self.maj_size.value() | 1
-        out = os.path.join(self.tmp, 'majority%d_%d.tif' % (size, int(time.time())))
+        out = self.tmp_file('majority%d' % size)
 
         def work(task):
             return engine.majority_filter(src, out, size, progress=task.setProgress,
@@ -971,8 +1034,10 @@ class TarskiDock(QDockWidget):
         if not src:
             return
         n = self.sieve_px.value()
-        out = os.path.join(self.tmp, 'sieve%d_%d.tif' % (n, int(time.time())))
-        self.run_task('Sieve', lambda task: engine.sieve(src, out, n),
+        out = self.tmp_file('sieve%d' % n)
+        self.run_task('Sieve', lambda task: engine.sieve(
+                          src, out, n, progress=task.setProgress,
+                          cancel=task.isCanceled),
                       lambda p: self._post_done(p, '%s · sieve %d' % (lyr.name(), n)))
 
     def _post_done(self, path, title):
@@ -997,14 +1062,18 @@ class TarskiDock(QDockWidget):
         def done(acc):
             labels = acc['labels']
             n = len(labels)
-            self.metric.setText('Overall accuracy %.2f%%  ·  Kappa %.3f  ·  %d px'
-                                % (100 * acc['overall'], acc['kappa'], acc['samples']))
+            txt = 'Overall accuracy %.2f%%  ·  Kappa %.3f  ·  %d px' % (
+                100 * acc['overall'], acc['kappa'], acc['samples'])
+            if acc['unclassified']:
+                txt += '  ·  %d reference px unclassified' % acc['unclassified']
+            self.metric.setText(txt)
             hdr = [str(l) for l in labels] + ['Total', "User's %"]
             t = self.report
             t.clear()
             t.setRowCount(n + 2)
             t.setColumnCount(n + 2)
             t.setHorizontalHeaderLabels(hdr)
+            t.verticalHeader().setVisible(True)
             t.setVerticalHeaderLabels([str(l) for l in labels] + ['Total', "Producer's %"])
             cm = acc['matrix']
             rows = [[str(int(v)) for v in cm[i]] + [str(int(cm[i].sum())),
@@ -1020,7 +1089,8 @@ class TarskiDock(QDockWidget):
             t.resizeColumnsToContents()
             self.last_report = [['classified \\ reference'] + hdr] + \
                 [[t.verticalHeaderItem(r).text()] + vals for r, vals in enumerate(rows)] + \
-                [[], ['overall_accuracy', acc['overall']], ['kappa', acc['kappa']]]
+                [[], ['overall_accuracy', acc['overall']], ['kappa', acc['kappa']],
+                 ['unclassified_reference_pixels', acc['unclassified']]]
             self.say('Accuracy: OA %.2f%%, kappa %.3f' % (100 * acc['overall'], acc['kappa']),
                      Qgis.Success)
 
@@ -1047,8 +1117,12 @@ class TarskiDock(QDockWidget):
                     t.setItem(r, c, QTableWidgetItem(v))
             t.resizeColumnsToContents()
             tot = sum(d['area_ha'] for d in rows)
-            self.metric.setText('Total classified area %.2f ha%s' % (
-                tot, '  (⚠ geographic CRS: areas in degrees²)' if rep['geographic'] else ''))
+            note = ''
+            if rep.get('geodesic'):
+                note = '  (geographic CRS: ellipsoidal areas)'
+            elif rep['geographic']:
+                note = '  (⚠ rotated geographic grid: areas in degrees²)'
+            self.metric.setText('Total classified area %.2f ha%s' % (tot, note))
             self.last_report = [hdr] + [[d['class'], d['name'], d['pixels'],
                                          d['area_ha'], d['percent']] for d in rows]
 
@@ -1062,6 +1136,6 @@ class TarskiDock(QDockWidget):
         if fn:
             if not fn.lower().endswith('.csv'):
                 fn += '.csv'
-            with open(fn, 'w', newline='') as f:
+            with open(fn, 'w', newline='', encoding='utf-8') as f:
                 csv.writer(f).writerows(self.last_report)
             self.say('Exported %s' % fn)

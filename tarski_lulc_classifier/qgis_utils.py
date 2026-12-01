@@ -1,7 +1,7 @@
 """Small QGIS helpers shared by the dock and the Processing provider."""
 from qgis.core import (
-    QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject,
-    QgsPalettedRasterRenderer, QgsRasterLayer,
+    QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsCsException,
+    QgsFeatureRequest, QgsProject, QgsPalettedRasterRenderer, QgsRasterLayer,
 )
 from qgis.PyQt.QtGui import QColor
 
@@ -25,7 +25,11 @@ def collect_rois(source, class_field, dest_crs, name_field=None,
             QgsProject.instance().transformContext()
         xform = QgsCoordinateTransform(src_crs, dest_crs, tc)
     rois, names, colors = [], {}, {}
-    for f in source.getFeatures():
+    fields = source.fields()
+    wanted = [n for n in (class_field, name_field, color_field)
+              if n and fields.indexOf(n) >= 0]
+    req = QgsFeatureRequest().setSubsetOfAttributes(wanted, fields)
+    for f in source.getFeatures(req):
         g = f.geometry()
         cid = f[class_field]
         if g is None or g.isEmpty() or cid in (None, '') or \
@@ -38,7 +42,10 @@ def collect_rois(source, class_field, dest_crs, name_field=None,
         if cid <= 0:
             continue
         if xform:
-            g.transform(xform)
+            try:
+                g.transform(xform)
+            except QgsCsException:
+                continue  # outside the raster CRS' valid area
         rois.append((cid, bytes(g.asWkb())))
         if name_field and f[name_field] not in (None, '') and cid not in names:
             names[cid] = str(f[name_field])

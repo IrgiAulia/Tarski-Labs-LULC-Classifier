@@ -110,7 +110,8 @@ class SupervisedAlg(_Base):
             'METHOD', 'Method', list(engine.SUPERVISED.values()),
             defaultValue=self.METHODS.index('rf')))
         self.addParameter(QgsProcessingParameterNumber(
-            'THRESHOLD', 'Reject threshold (statistical methods, 0 = off)',
+            'THRESHOLD', 'Reject threshold (min. distance, Mahalanobis, '
+            'max. likelihood, SAM; 0 = off)',
             QgsProcessingParameterNumber.Double, 0, minValue=0))
         self.addParameter(QgsProcessingParameterNumber(
             'TREES', 'Random forest trees', QgsProcessingParameterNumber.Integer,
@@ -135,8 +136,13 @@ class SupervisedAlg(_Base):
         feedback.pushInfo('Extracting training pixels…')
         X, y = engine.extract_samples(path, rois, cancel=cancel)
         feedback.pushInfo('%d pixels, %d classes' % (len(y), len(set(y.tolist()))))
-        params = {'threshold': thr,
+        # the reject threshold is a distance / angle / probability and only
+        # means something for the statistical methods
+        params = {'threshold': thr if method in engine.THRESHOLD_METHODS else None,
                   'trees': self.parameterAsInt(parameters, 'TREES', context)}
+        if feedback.isCanceled():
+            return {}
+        feedback.pushInfo('Training %s…' % engine.SUPERVISED[method])
         model = engine.Model(method, **params).fit(X, y)
         model.names = {int(c): names.get(int(c), 'Class %d' % c) for c in model.classes}
         out = self.parameterAsOutputLayer(parameters, 'OUTPUT', context)
@@ -229,6 +235,42 @@ class MajorityAlg(_Base):
         return {'OUTPUT': out}
 
 
+class SieveAlg(_Base):
+    GROUP = 'Post-processing'
+
+    def name(self):
+        return 'sieve'
+
+    def displayName(self):
+        return 'Sieve (remove small patches)'
+
+    def shortHelpString(self):
+        return ('Merge patches smaller than the given number of pixels into '
+                'their largest neighbour (GDAL sieve).')
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterRasterLayer('INPUT', 'Classified raster'))
+        self.addParameter(QgsProcessingParameterNumber(
+            'THRESHOLD', 'Minimum patch size (pixels)',
+            QgsProcessingParameterNumber.Integer, 10, minValue=2))
+        self.addParameter(QgsProcessingParameterBoolean(
+            'EIGHT', 'Use 8-connectedness', defaultValue=True))
+        self.addParameter(QgsProcessingParameterRasterDestination('OUTPUT', 'Sieved'))
+
+    def processAlgorithm(self, parameters, context, feedback):
+        src = self.parameterAsRasterLayer(parameters, 'INPUT', context).source()
+        out = self.parameterAsOutputLayer(parameters, 'OUTPUT', context)
+        progress, cancel = self._cb(feedback)
+        try:
+            engine.sieve(src, out, self.parameterAsInt(parameters, 'THRESHOLD', context),
+                         self.parameterAsBool(parameters, 'EIGHT', context),
+                         progress=progress, cancel=cancel)
+        except engine.Cancelled:
+            return {}
+        self._style(context, out)
+        return {'OUTPUT': out}
+
+
 class AccuracyAlg(_Base):
     GROUP = 'Post-processing'
 
@@ -272,6 +314,8 @@ class AccuracyAlg(_Base):
             w.writerow([])
             w.writerow(['overall_accuracy', acc['overall']])
             w.writerow(['kappa', acc['kappa']])
+            w.writerow(['samples', acc['samples']])
+            w.writerow(['unclassified_reference_pixels', acc['unclassified']])
         feedback.pushInfo('Overall accuracy %.4f, kappa %.4f' % (acc['overall'], acc['kappa']))
         return {'OUTPUT': out, 'OVERALL': acc['overall'], 'KAPPA': acc['kappa']}
 
@@ -288,5 +332,6 @@ class TarskiProvider(QgsProcessingProvider):
         return QIcon(ICON)
 
     def loadAlgorithms(self):
-        for alg in (SupervisedAlg, UnsupervisedAlg, MajorityAlg, AccuracyAlg):
+        for alg in (SupervisedAlg, UnsupervisedAlg, MajorityAlg, SieveAlg,
+                    AccuracyAlg):
             self.addAlgorithm(alg())

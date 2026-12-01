@@ -3,13 +3,14 @@ name=Tarski Labs - LULC Classifier
 qgisMinimumVersion=3.34
 qgisMaximumVersion=3.99
 description=Lightweight land use / land cover classification: draw ROIs, train, preview and classify in one dock.
-version=1.0.2
+version=1.1.0
 author=Tarski Labs
 email=gamerkeren31@gmail.com
 about=One lightweight package combining the classification workflow of the Semi-Automatic Classification Plugin with the image-classification tools of SAGA GIS (via SAGA NextGen), re-implemented in pure Python on the GDAL, NumPy, SciPy and scikit-learn already bundled with QGIS. No Remotior Sensus, no SAGA binaries, no extra installs.
   Supervised: Minimum Distance, Mahalanobis, Maximum Likelihood, Spectral Angle Mapper, Parallelepiped, Random Forest, SVM, Multi-layer Perceptron.
   Unsupervised: K-Means, ISODATA.
   Post-processing: majority filter, sieve, accuracy assessment (confusion matrix, OA, kappa), area report.
+  Multi-core, memory-bounded block processing tuned for Apple Silicon (works on every platform).
   All tools are also available in the Processing Toolbox and Model Builder.
 category=Raster
 tags=classification,land cover,land use,LULC,remote sensing,random forest,maximum likelihood,ISODATA,accuracy,SAGA,SCP
@@ -17,6 +18,11 @@ icon=icon.png
 experimental=False
 deprecated=False
 hasProcessingProvider=yes
-changelog=1.0.2 Processing Toolbox outputs now get the class legend applied when loaded (fixes 0–255 legend).
+changelog=1.1.0 Performance and accuracy release, tuned for macOS / Apple Silicon.
+  Speed: 2.6-3.2x faster statistical classifiers (multi-core prediction, read-ahead I/O, memory-sized blocks), 3.6x faster majority filter, 11x faster SVM classification (9x faster training), 2.8x faster ISODATA, 4.6x faster accuracy assessment, ~20% faster random-forest training with ~2x smaller models; ~13% lower peak memory.
+  Accuracy: hold-out validation by whole ROI (realistic score), numerically stable distances on 16-bit data, covariance shrinkage for small classes, majority-filter ties keep the original class, exact ellipsoidal areas for geographic CRS, unclassified reference pixels reported.
+  Fixes: Processing reject threshold no longer applied to RF/MLP; GDAL 3.11+ 'Memory' driver warnings; sieve no longer bloats files and can be cancelled; temp outputs never overwrite open rasters; custom-CRS ROI layers; crash when the plugin is unloaded during a job; multiband stacks on GDAL < 3.8; MLP early-stopping error on small classes.
+  New: Sieve tool in the Processing Toolbox.
+  1.0.2 Processing Toolbox outputs now get the class legend applied when loaded (fixes 0–255 legend).
   1.0.1 Legend shows only the classes present (no 0–255 palette entries); .qml style written next to every output.
   1.0.0 First release.
